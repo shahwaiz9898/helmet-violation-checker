@@ -28,7 +28,7 @@ A classroom demonstration of transfer learning for image classification: given a
 - **Per class (test):** no_violation precision 0.81 / recall 0.92; violation precision 0.85 / recall 0.68.
 - **Confusion matrix (test):** 35 correct OK, 17 correct violations, **3 false alarms, 8 missed violations**.
 - **Selection:** best validation macro F1 over all epochs of 4 experiments (frozen; + layer4; + layer3 & schedule; + 288 px input).
-- **Representative errors:** bare-headed pedestrians causing false alarms; a helmet hanging on the bike hiding a violation; small or partly hidden heads; riders seen from behind.
+- **Representative errors:** bare-headed pedestrians causing false alarms; a helmet hanging on the bike hiding a violation; small or partly hidden heads; riders seen from behind; a bare-headed cyclist in a city street called "no violation" with 96% confidence (shortcut learning: most bicycle photos in the data show helmets).
 
 ## Input preprocessing
 - **Accepted files:** JPG, PNG (up to 4096 × 4096).

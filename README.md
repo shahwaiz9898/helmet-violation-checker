@@ -217,6 +217,8 @@ Single-rider photos are the hardest: one small helmet (or bare head) decides the
 
 The model makes **more missed violations (8) than false alarms (3)**: violation recall is only 0.68.
 
+**A mistake found while testing the app (photo from the internet, not in the dataset and not included in this repo):** a close-up of a man cycling in a city street with **no helmet** was labelled **✅ No violation with 96% confidence**. The most likely reason is **shortcut learning**: in this dataset, most bicycle photos taken in Western city streets show riders **with** helmets, while most bare-headed riders are on motorbikes and scooters in Asian traffic. The model seems to have partly learned *"bicycle in a city street = safe"* from the background and vehicle type, instead of looking only at the rider's head. The same pattern explains the confident missed violations on the test set.
+
 ## 8. Metrics explained
 
 - **Accuracy:** share of photos labelled correctly. Easy to read, but misleading when one class is more common.
@@ -228,6 +230,7 @@ The model makes **more missed violations (8) than false alarms (3)**: violation 
 
 ## 9. Known failure cases
 
+- **Shortcut learning (vehicle and background):** a bare-headed **cyclist in a city street** can be called "no violation" with high confidence, because most bicycle photos in the training data show helmets. A fix would be to train on head crops (the dataset's boxes) so the model can only look at heads.
 - **Who is riding?** The model judges the whole photo. Pedestrians, shop staff or spectators without helmets can trigger a false alarm.
 - **Helmet visible but not worn:** a helmet held in the hand, hanging on the mirror or on the seat can hide a violation.
 - **Small, distant or hidden heads**, riders seen from behind, motion blur and night photos.

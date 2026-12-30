@@ -116,7 +116,7 @@ with tab_results:
         st.info(f"A simple guess (always saying 'violation') gets **{metrics['baseline']['validation_accuracy']:.0%}** "
                 f"right. Our model gets **{test['accuracy']:.1%}**.")
 
-        st.markdown("##### 🎓 Details for teachers")
+        st.markdown("##### 📈 Technical details")
         with st.expander("Learning curves"):
             st.image(str(RESULTS / "learning_curves.png"))
             st.caption("Dashed = training, solid = validation. If training keeps improving but validation doesn't, "
