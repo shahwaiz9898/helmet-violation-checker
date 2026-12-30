@@ -1,0 +1,52 @@
+{
+  "experiment": "4_layer34_288",
+  "unfrozen_layers": [
+    "layer3",
+    "layer4"
+  ],
+  "image_size": 288,
+  "best_epoch": 6,
+  "best_validation_macro_f1": 0.8022,
+  "best_validation_accuracy": 0.8175,
+  "best_validation_loss": 0.3934,
+  "selection_rule": "highest validation macro F1 (ties: lower validation loss), across all epochs of all runs",
+  "architecture": "ResNet18 (ImageNet weights) + new Linear(512, 2) head",
+  "pretrained_weights": "ResNet18_Weights.IMAGENET1K_V1",
+  "trainable_parameters": 10494466,
+  "loss": "CrossEntropyLoss (label_smoothing=0.1 while training)",
+  "optimizer": "AdamW",
+  "head_learning_rate": 0.001,
+  "backbone_learning_rate": 0.0001,
+  "cosine_schedule": true,
+  "train_batch_size": 16,
+  "epochs": 8,
+  "seed": 42,
+  "device": "cpu",
+  "torch_version": "2.16.0+cpu",
+  "torchvision_version": "0.29.2+cpu",
+  "splits": {
+    "train": {
+      "photos": 3417,
+      "distinct_originals": 440,
+      "violation": 1995,
+      "no_violation": 1422
+    },
+    "validation": {
+      "photos": 126,
+      "distinct_originals": 126,
+      "violation": 53,
+      "no_violation": 73
+    },
+    "test": {
+      "photos": 63,
+      "distinct_originals": 63,
+      "violation": 25,
+      "no_violation": 38
+    }
+  },
+  "class_names": [
+    "no_violation",
+    "violation"
+  ],
+  "inference_transform": "Resize((288, 288)) -> ToTensor -> Normalize(ImageNet mean/std)"
+}
