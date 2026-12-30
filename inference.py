@@ -25,7 +25,7 @@ from torchvision.models import ResNet18_Weights, resnet18
 
 ROOT = Path(__file__).resolve().parent
 CHECKPOINT_PATH = ROOT / "artifacts" / "best_model.pt"
-# Checkpoints are not committed to Git. For the online app, the trained checkpoint is attached to a
+# Checkpoints are not committed to Git. For a fresh clone, the trained checkpoint is attached to a
 # GitHub Release and downloaded on first use. Set HELMET_MODEL_URL to use a different location.
 MODEL_URL = os.environ.get(
     "HELMET_MODEL_URL",

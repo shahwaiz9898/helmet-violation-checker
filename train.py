@@ -499,7 +499,7 @@ def main() -> None:
     (ARTIFACTS / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
     # Copy the small result files (charts + numbers, no data or checkpoint) into docs/ so they can be
-    # committed and shown in the README and the online app. Skipped for smoke runs.
+    # committed and shown in the README and the app. Skipped for smoke runs.
     if not args.quick and args.only is None:
         DOCS.mkdir(exist_ok=True)
         for name in ("metrics.json", "config.json", "learning_curves.png", "confusion_matrix.png",

@@ -77,7 +77,7 @@ def test_checkpoint_round_trip_with_safe_loader(tmp_path):
 
 
 def test_checkpoint_is_downloaded_when_missing(tmp_path):
-    """The online app has no artifacts/ folder: ensure_checkpoint() must fetch the file from its URL."""
+    """A fresh clone has no artifacts/ folder: ensure_checkpoint() must fetch the file from its URL."""
     source = tmp_path / "release_asset.pt"
     torch.save({"state_dict": inference.build_model(pretrained=False).state_dict(), "config": {}}, source)
     target = tmp_path / "artifacts" / "best_model.pt"

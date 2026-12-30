@@ -99,7 +99,15 @@ pytest -v
 
 `train.py` writes everything into `artifacts/` (ignored by Git): `best_model.pt`, `config.json`, `metrics.json`, `learning_curves.png`, `confusion_matrix.png`, `test_predictions.csv`, `test_errors.png`, `test_correct.png`.
 
-The online app (and `streamlit run app.py` without a local `artifacts/` folder) downloads the trained checkpoint from this repository's **GitHub Release** on first use, so **you can try the app without training**. The result charts it shows are committed in `docs/`.
+### Try the app without training (recommended for reviewers)
+
+You do **not** need the dataset or a training run to try the app. After the setup steps above:
+
+```bash
+streamlit run app.py
+```
+
+On first start, the app downloads the trained checkpoint (`best_model.pt`, 43 MB) from this repository's [**v1.0 Release**](https://github.com/shahwaiz9898/helmet-violation-checker/releases/tag/v1.0) into `artifacts/`. Then pick one of the 6 example photos or upload your own. The results tab uses the charts committed in `docs/`.
 
 To reproduce the checkpoint faster, train only the selected experiment (~25 min): `python train.py --only 4_layer34_288`.
 

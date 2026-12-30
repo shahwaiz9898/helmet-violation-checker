@@ -16,7 +16,7 @@ from PIL import Image, UnidentifiedImageError
 from inference import DISPLAY_NAMES, MAX_IMAGE_SIDE, load_checkpoint, predict
 
 ROOT = Path(__file__).resolve().parent
-# Results come from artifacts/ after a local training run, or from the committed copies in docs/ (online app).
+# Results come from artifacts/ after a local training run, or from the committed copies in docs/ (fresh clone without training).
 RESULTS = ROOT / "artifacts" if (ROOT / "artifacts" / "metrics.json").exists() else ROOT / "docs"
 SAMPLES = sorted((ROOT / "sample_images").glob("*.jpg"))
 SAMPLE_LABELS = {
