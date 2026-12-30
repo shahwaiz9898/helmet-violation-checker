@@ -1,3 +1,6 @@
+# CPU-only PyTorch wheels: much smaller than the default GPU build, and enough for this project
+# (also lets the app fit on free hosting such as Streamlit Community Cloud).
+--extra-index-url https://download.pytorch.org/whl/cpu
 torch>=2.2
 torchvision>=0.17
 streamlit>=1.44
