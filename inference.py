@@ -27,7 +27,10 @@ ROOT = Path(__file__).resolve().parent
 CHECKPOINT_PATH = ROOT / "artifacts" / "best_model.pt"
 # Checkpoints are not committed to Git. For the online app, the trained checkpoint is attached to a
 # GitHub Release and downloaded on first use. Set HELMET_MODEL_URL to use a different location.
-MODEL_URL = os.environ.get("HELMET_MODEL_URL", "")
+MODEL_URL = os.environ.get(
+    "HELMET_MODEL_URL",
+    "https://github.com/shahwaiz9898/helmet-violation-checker/releases/download/v1.0/best_model.pt",
+)
 # Label 0 = every rider in the photo wears a helmet; label 1 = at least one rider has no helmet.
 CLASS_NAMES = ["no_violation", "violation"]
 DISPLAY_NAMES = {"no_violation": "No violation", "violation": "Violation"}
