@@ -1,22 +1,29 @@
 """
-Prediction Studio - train.py
-============================
-Transfer learning: a pretrained ResNet18 adapted to 10 CIFAR-10 classes.
+Helmet Violation Checker - train.py
+===================================
+Transfer learning: a pretrained ResNet18 adapted to say whether a photo shows a helmet violation.
 
-Run:
-  python train.py                 # full run (~5-10 min on a laptop CPU)
-  python train.py --quick         # tiny smoke run (~1-2 min) to check everything works
+  no_violation (0): every rider in the photo wears a helmet
+  violation    (1): at least one rider has no helmet
+
+Data: "Bike Helmet Detection" v2 by Syed Salman Reza (Roboflow, Public Domain), Pascal VOC export.
+Put the downloaded zip in data/ (see README), then run:
+  python train.py                 # full run (~60-75 min on a laptop CPU)
+  python train.py --quick         # tiny smoke run (~3 min) to check everything works
 
 What it does, in order:
-1. Load the CIFAR-10 classroom subset (downloaded once into data/ if missing).
-2. Split it into balanced train / validation / held-out test sets (seed 42).
+1. Read every photo's boxes ("With Helmet" / "Without Helmet") and turn them into ONE label per photo.
+2. Use the dataset's own train / valid / test split, after checking that no original photo
+   (or any augmented copy of it) appears in more than one split.
 3. Report a majority-class baseline on the validation set.
-4. Train two experiments that differ in ONE setting:
-     frozen_backbone  - only the new 10-class head learns
-     finetune_layer4  - the head AND ResNet18's last block (layer4) learn
-5. Keep the best epoch of each run by validation accuracy, then pick the better run (validation only).
+4. Train four experiments, each adding ONE idea to the previous one (see EXPERIMENTS):
+     1_frozen_224   - only the new 2-class head learns (224 px)
+     2_layer4_224   - + fine-tune ResNet18's last block (layer4)
+     3_layer34_224  - + fine-tune layer3 too, two learning rates, cosine schedule, label smoothing
+     4_layer34_288  - + bigger 288 px input so small helmets keep more detail
+5. Keep the best epoch of each run by validation macro F1, then pick the best run (validation only).
 6. Evaluate the held-out test set ONCE with that checkpoint, and save curves, a confusion matrix,
-   class-wise metrics, predictions and the most confident mistakes into artifacts/.
+   class-wise metrics, predictions, errors and accuracy by number of riders into artifacts/.
 """
 
 from pathlib import Path
@@ -25,8 +32,10 @@ import copy
 import csv
 import json
 import random
+import re
+import shutil
 import time
-import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 
 import matplotlib
@@ -37,90 +46,126 @@ import numpy as np
 import torch
 import torchvision
 from PIL import Image
-from sklearn.metrics import ConfusionMatrixDisplay, classification_report, confusion_matrix
+from sklearn.metrics import ConfusionMatrixDisplay, classification_report, confusion_matrix, f1_score
 from torch import nn
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
-from torchvision.models import ResNet18_Weights
 
-from inference import CHECKPOINT_PATH, CLASS_NAMES, build_model, evaluation_transform
+from inference import CHECKPOINT_PATH, CLASS_NAMES, IMAGE_SIZE, build_model, evaluation_transform, normalize
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
+VOC_DIR = DATA_DIR / "helmet_voc"
 ARTIFACTS = ROOT / "artifacts"
-ZIP_PATH = DATA_DIR / "cifar10_classroom_subset.zip"
-NPZ_PATH = DATA_DIR / "cifar10_subset.npz"
-# The same small, balanced CIFAR-10 subset your trainer bundles with the Week 4 class code.
-DATA_URL = ("https://raw.githubusercontent.com/ZafarAli110/ned-ai-bootcamp/main/"
-            "week4/day1/03_cnns/data/cifar10_classroom_subset.zip")
+DOCS = ROOT / "docs"  # committed copies of the result charts/numbers (no data, no checkpoint)
+SPLITS = {"train": "train", "validation": "valid", "test": "test"}  # our name -> folder name in the export
 
 SEED = 42
-LEARNING_RATE = 0.0005
 TRAIN_BATCH_SIZE = 16
-EVAL_BATCH_SIZE = 64
+EVAL_BATCH_SIZE = 32
 
-# The two experiments differ in one controlled setting: whether layer4 is fine-tuned.
+# Each experiment adds ONE idea to the one before it, so we can see which change helped.
+# All of them are compared on the validation set only; the test set is opened once at the end.
 EXPERIMENTS = [
-    {"name": "frozen_backbone", "fine_tune": False},
-    {"name": "finetune_layer4", "fine_tune": True},
+    # 1. Only the new 2-class head learns; ResNet18 stays exactly as pretrained.
+    {"name": "1_frozen_224", "unfreeze": [], "image_size": 224, "epochs": 6,
+     "head_lr": 5e-4, "backbone_lr": 0.0, "cosine": False, "label_smoothing": 0.0},
+    # 2. + fine-tune the last block (layer4).
+    {"name": "2_layer4_224", "unfreeze": ["layer4"], "image_size": 224, "epochs": 6,
+     "head_lr": 5e-4, "backbone_lr": 5e-4, "cosine": False, "label_smoothing": 0.0},
+    # 3. + fine-tune layer3 too, smaller learning rate for pretrained layers, cosine schedule, label smoothing.
+    {"name": "3_layer34_224", "unfreeze": ["layer3", "layer4"], "image_size": 224, "epochs": 8,
+     "head_lr": 1e-3, "backbone_lr": 1e-4, "cosine": True, "label_smoothing": 0.1},
+    # 4. + bigger input (288 px) so small helmets keep more detail.
+    {"name": "4_layer34_288", "unfreeze": ["layer3", "layer4"], "image_size": 288, "epochs": 8,
+     "head_lr": 1e-3, "backbone_lr": 1e-4, "cosine": True, "label_smoothing": 0.1},
 ]
 
 
 # ---------------------------------------------------------------- data
-class ArrayImageDataset(Dataset):
-    """Wrap NumPy RGB arrays so torchvision transforms run on each image."""
+def original_name(image_path: Path) -> str:
+    """Roboflow names files '<original>_png_jpg.rf.<hash>.jpg'; augmented copies share '<original>'."""
+    return re.sub(r"(_png)?(_jpg)?\.rf\.[0-9a-f]+$", "", image_path.stem)
 
-    def __init__(self, images: np.ndarray, targets: list[int], transform):
-        self.images = images
-        self.targets = targets
+
+def read_voc_folder(folder: Path) -> list[dict]:
+    """One record per photo: path, label, rider counts. Photos with no boxes are skipped
+    (they appear only in the train folder, where augmentation cropped every rider out)."""
+    records = []
+    for xml_path in sorted(folder.glob("*.xml")):
+        root = ET.parse(xml_path).getroot()
+        names = [obj.findtext("name") for obj in root.iter("object")]
+        if not names:
+            continue
+        image_path = folder / root.findtext("filename")
+        records.append({
+            "path": image_path,
+            "original": original_name(image_path),
+            "with_helmet": names.count("With Helmet"),
+            "without_helmet": names.count("Without Helmet"),
+            "label": int("Without Helmet" in names),
+        })
+    return records
+
+
+def check_no_leakage(splits: dict[str, list[dict]]) -> None:
+    """Stop if the same original photo appears in two splits (that would make test scores look too good)."""
+    originals = {name: {r["original"] for r in records} for name, records in splits.items()}
+    names = list(originals)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            shared = originals[a] & originals[b]
+            if shared:
+                raise ValueError(f"Data leakage: {len(shared)} photos are in both {a} and {b}, e.g. {sorted(shared)[:3]}")
+
+
+def find_voc_dir() -> Path:
+    """Use data/helmet_voc/ if it exists, otherwise unzip the Roboflow zip found in data/."""
+    if (VOC_DIR / "train").exists():
+        return VOC_DIR
+    zips = sorted(DATA_DIR.glob("*.zip"))
+    if not zips:
+        raise FileNotFoundError(
+            "No dataset found. Download 'Bike Helmet Detection' (Pascal VOC format) from Roboflow and put the "
+            "zip in data/. See README.md, section 'Get the data'."
+        )
+    with zipfile.ZipFile(zips[0]) as archive:
+        archive.extractall(VOC_DIR)
+    return VOC_DIR
+
+
+def load_splits() -> dict[str, list[dict]]:
+    voc_dir = find_voc_dir()
+    splits = {name: read_voc_folder(voc_dir / folder) for name, folder in SPLITS.items()}
+    check_no_leakage(splits)
+    return splits
+
+
+class PhotoDataset(Dataset):
+    """Load photos from disk and apply a transform; the label comes from the record."""
+
+    def __init__(self, records: list[dict], transform):
+        self.records = records
         self.transform = transform
 
     def __len__(self) -> int:
-        return len(self.targets)
+        return len(self.records)
 
     def __getitem__(self, index: int):
-        return self.transform(Image.fromarray(self.images[index])), self.targets[index]
+        record = self.records[index]
+        with Image.open(record["path"]) as image:
+            tensor = self.transform(image.convert("RGB"))
+        return tensor, record["label"]
 
 
-def load_cifar_subset():
-    """Download (once) and unzip the classroom subset, then return its 4 arrays."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if not ZIP_PATH.exists():
-        print("Downloading the CIFAR-10 classroom subset (~4 MB)...")
-        urllib.request.urlretrieve(DATA_URL, ZIP_PATH)
-    if not NPZ_PATH.exists():
-        with zipfile.ZipFile(ZIP_PATH) as archive:
-            archive.extractall(DATA_DIR)
-    bundle = np.load(NPZ_PATH, allow_pickle=False)
-    return (bundle["train_images"], bundle["train_labels"].tolist(),
-            bundle["test_images"], bundle["test_labels"].tolist())
-
-
-def make_splits(train_labels: list[int], test_labels: list[int], per_class: int, seed: int = SEED):
-    """Balanced, stratified split: 3*per_class train + per_class validation per class from the
-    training pool, and per_class test images per class from the separate test pool."""
-    rng = random.Random(seed)
-    train_idx, val_idx, test_idx = [], [], []
-    for class_id in range(len(CLASS_NAMES)):
-        pool = [i for i, label in enumerate(train_labels) if label == class_id]
-        chosen = rng.sample(pool, per_class * 4)
-        train_idx += chosen[: per_class * 3]
-        val_idx += chosen[per_class * 3:]
-        test_pool = [i for i, label in enumerate(test_labels) if label == class_id]
-        test_idx += rng.sample(test_pool, per_class)
-    rng.shuffle(train_idx)
-    return train_idx, val_idx, test_idx
-
-
-def training_transform():
-    """Light augmentation for training only; validation/test use the clean evaluation transform."""
-    weights_transform = ResNet18_Weights.DEFAULT.transforms()
+def training_transform(image_size: int = IMAGE_SIZE):
+    """Light extra augmentation for training only. Validation/test use the clean evaluation transform."""
     return transforms.Compose([
-        transforms.Resize(256),
-        transforms.RandomResizedCrop(224, scale=(0.6, 1.0)),
+        transforms.RandomResizedCrop(image_size, scale=(0.75, 1.0), ratio=(0.9, 1.1)),
         transforms.RandomHorizontalFlip(),
+        transforms.ColorJitter(brightness=0.2, contrast=0.2),
         transforms.ToTensor(),
-        transforms.Normalize(weights_transform.mean, weights_transform.std),
+        normalize(),
     ])
 
 
@@ -132,7 +177,7 @@ def seed_everything(seed: int) -> None:
 
 
 def evaluate(model, loader, device, loss_function):
-    """Average loss, accuracy, labels, predictions and probabilities on a loader (no weight updates)."""
+    """Average loss, accuracy, macro F1, labels, predictions and probabilities (no weight updates)."""
     model.eval()
     total_loss, labels_all, probs_all = 0.0, [], []
     with torch.no_grad():
@@ -144,93 +189,122 @@ def evaluate(model, loader, device, loss_function):
     probs = torch.cat(probs_all).numpy()
     preds = probs.argmax(axis=1)
     accuracy = float((preds == np.array(labels_all)).mean())
-    return total_loss / len(labels_all), accuracy, labels_all, preds.tolist(), probs
+    macro_f1 = float(f1_score(labels_all, preds, average="macro", zero_division=0))
+    return total_loss / len(labels_all), accuracy, macro_f1, labels_all, preds.tolist(), probs
 
 
-def set_train_mode(model, fine_tune: bool) -> None:
+def set_train_mode(model, unfrozen: list[str]) -> None:
     """Only the trainable parts go into train mode; frozen layers stay in eval mode so their
     BatchNorm running statistics are not changed by our small dataset."""
     model.eval()
     model.fc.train()
-    if fine_tune:
-        model.layer4.train()
+    for layer_name in unfrozen:
+        getattr(model, layer_name).train()
 
 
-def run_experiment(experiment, loaders, epochs, device):
+def make_loaders(splits, image_size: int) -> dict:
+    generator = torch.Generator().manual_seed(SEED)
+    return {
+        "train": DataLoader(PhotoDataset(splits["train"], training_transform(image_size)),
+                            batch_size=TRAIN_BATCH_SIZE, shuffle=True, generator=generator),
+        "validation": DataLoader(PhotoDataset(splits["validation"], evaluation_transform(image_size)),
+                                 batch_size=EVAL_BATCH_SIZE),
+    }
+
+
+def run_experiment(experiment, splits, epochs, device):
     """Train one experiment and return its history and the best-validation state_dict."""
     seed_everything(SEED)
+    loaders = make_loaders(splits, experiment["image_size"])
     model = build_model(pretrained=True)
     for parameter in model.parameters():
         parameter.requires_grad = False
     for parameter in model.fc.parameters():
         parameter.requires_grad = True
-    if experiment["fine_tune"]:
-        for parameter in model.layer4.parameters():
+    backbone_parameters = []
+    for layer_name in experiment["unfreeze"]:
+        for parameter in getattr(model, layer_name).parameters():
             parameter.requires_grad = True
+            backbone_parameters.append(parameter)
     model.to(device)
 
+    # Two learning rates: the new head can learn fast; pretrained layers move slowly so we
+    # don't wipe out what they learned from ImageNet.
+    groups = [{"params": list(model.fc.parameters()), "lr": experiment["head_lr"]}]
+    if backbone_parameters:
+        groups.append({"params": backbone_parameters, "lr": experiment["backbone_lr"]})
+    optimizer = torch.optim.AdamW(groups)
+    # Cosine schedule: start with the full learning rate and lower it smoothly towards 0 by the last epoch.
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs) if experiment["cosine"] else None
+    # Label smoothing: train towards 95%/5% instead of 100%/0%, so the model isn't over-sure.
+    train_loss_function = nn.CrossEntropyLoss(label_smoothing=experiment["label_smoothing"])
+    loss_function = nn.CrossEntropyLoss()  # plain loss for validation, so all experiments are comparable
     trainable = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=LEARNING_RATE)
-    loss_function = nn.CrossEntropyLoss()
-    history, best = [], {"val_accuracy": -1.0, "val_loss": float("inf"), "epoch": 0, "state_dict": None}
+    history = []
+    best = {"val_macro_f1": -1.0, "val_loss": float("inf"), "epoch": 0, "state_dict": None}
 
     for epoch in range(1, epochs + 1):
         started = time.time()
-        set_train_mode(model, experiment["fine_tune"])
+        set_train_mode(model, experiment["unfreeze"])
         total_loss, correct, rows = 0.0, 0, 0
         for images, labels in loaders["train"]:
             images, labels = images.to(device), labels.to(device)
             optimizer.zero_grad()
             scores = model(images)
-            loss = loss_function(scores, labels)
+            loss = train_loss_function(scores, labels)
             loss.backward()
             optimizer.step()
             total_loss += loss.item() * labels.size(0)
             correct += (scores.argmax(dim=1) == labels).sum().item()
             rows += labels.size(0)
+        if scheduler:
+            scheduler.step()
 
-        val_loss, val_accuracy, *_ = evaluate(model, loaders["val"], device, loss_function)
+        val_loss, val_accuracy, val_f1, *_ = evaluate(model, loaders["validation"], device, loss_function)
         row = {
             "epoch": epoch,
             "train_loss": round(total_loss / rows, 4),
             "train_accuracy": round(correct / rows, 4),
             "val_loss": round(val_loss, 4),
             "val_accuracy": round(val_accuracy, 4),
+            "val_macro_f1": round(val_f1, 4),
             "seconds": round(time.time() - started, 1),
         }
         history.append(row)
         print(f"  [{experiment['name']}] epoch {epoch}: train_loss={row['train_loss']:.3f} "
               f"train_acc={row['train_accuracy']:.1%} val_loss={row['val_loss']:.3f} "
-              f"val_acc={row['val_accuracy']:.1%} ({row['seconds']}s)")
+              f"val_acc={row['val_accuracy']:.1%} val_macroF1={row['val_macro_f1']:.3f} ({row['seconds']}s)", flush=True)
 
-        # Best = highest validation accuracy; ties go to the lower validation loss.
-        if (val_accuracy, -val_loss) > (best["val_accuracy"], -best["val_loss"]):
-            best = {"val_accuracy": val_accuracy, "val_loss": val_loss, "epoch": epoch,
+        # Best = highest validation macro F1; ties go to the lower validation loss.
+        if (val_f1, -val_loss) > (best["val_macro_f1"], -best["val_loss"]):
+            best = {"val_macro_f1": val_f1, "val_loss": val_loss, "val_accuracy": val_accuracy, "epoch": epoch,
                     "state_dict": copy.deepcopy(model.state_dict())}
 
-    trainable_count = sum(p.numel() for p in trainable)
-    return {"name": experiment["name"], "fine_tune": experiment["fine_tune"], "history": history,
-            "best_epoch": best["epoch"], "best_val_accuracy": round(best["val_accuracy"], 4),
-            "best_val_loss": round(best["val_loss"], 4), "trainable_parameters": trainable_count,
-            "state_dict": best["state_dict"]}
+    return {"name": experiment["name"], "settings": {k: v for k, v in experiment.items() if k != "name"},
+            "history": history,
+            "best_epoch": best["epoch"], "best_val_macro_f1": round(best["val_macro_f1"], 4),
+            "best_val_accuracy": round(best["val_accuracy"], 4), "best_val_loss": round(best["val_loss"], 4),
+            "trainable_parameters": sum(p.numel() for p in trainable), "state_dict": best["state_dict"]}
 
 
 # ---------------------------------------------------------------- reporting
 def plot_learning_curves(results, path: Path) -> None:
-    figure, (loss_ax, acc_ax) = plt.subplots(1, 2, figsize=(11, 4))
-    for result, color in zip(results, ["tab:blue", "tab:orange"]):
+    figure, axes = plt.subplots(1, 3, figsize=(15, 4))
+    panels = [("loss", "Loss (lower is better)", "Cross-entropy loss"),
+              ("accuracy", "Accuracy (higher is better)", "Accuracy"),
+              ("macro_f1", "Validation macro F1 (used to pick the model)", "Macro F1")]
+    for result, color in zip(results, ["tab:blue", "tab:orange", "tab:green", "tab:red"]):
         epochs = [row["epoch"] for row in result["history"]]
-        loss_ax.plot(epochs, [r["train_loss"] for r in result["history"]], "--", color=color,
-                     label=f"{result['name']} train")
-        loss_ax.plot(epochs, [r["val_loss"] for r in result["history"]], "-", color=color,
-                     label=f"{result['name']} validation")
-        acc_ax.plot(epochs, [r["train_accuracy"] for r in result["history"]], "--", color=color,
-                    label=f"{result['name']} train")
-        acc_ax.plot(epochs, [r["val_accuracy"] for r in result["history"]], "-", color=color,
+        for ax, (key, _, _) in zip(axes, panels):
+            if key != "macro_f1":
+                ax.plot(epochs, [r[f"train_{key}"] for r in result["history"]], "--", color=color,
+                        label=f"{result['name']} train")
+            ax.plot(epochs, [r[f"val_{key}"] for r in result["history"]], "-", color=color,
                     label=f"{result['name']} validation")
-    loss_ax.set(title="Loss (lower is better)", xlabel="Epoch", ylabel="Cross-entropy loss")
-    acc_ax.set(title="Accuracy (higher is better)", xlabel="Epoch", ylabel="Accuracy", ylim=(0, 1))
-    for ax in (loss_ax, acc_ax):
+    for ax, (key, title, ylabel) in zip(axes, panels):
+        ax.set(title=title, xlabel="Epoch", ylabel=ylabel)
+        if key != "loss":
+            ax.set_ylim(0, 1)
         ax.grid(alpha=0.3)
         ax.legend(fontsize=8)
         ax.set_xticks(epochs)
@@ -239,96 +313,110 @@ def plot_learning_curves(results, path: Path) -> None:
     plt.close(figure)
 
 
-def plot_examples(images, rows, title, path: Path) -> None:
-    """Grid of test images with their true label, prediction and confidence."""
+def plot_examples(rows, title, path: Path) -> None:
+    """Grid of test photos with true label, prediction and confidence."""
     if not rows:
         return
     columns = min(4, len(rows))
-    figure, axes = plt.subplots(int(np.ceil(len(rows) / columns)), columns, figsize=(3 * columns, 3.3 * np.ceil(len(rows) / columns)))
+    lines = int(np.ceil(len(rows) / columns))
+    figure, axes = plt.subplots(lines, columns, figsize=(3.4 * columns, 3.7 * lines))
     for ax, row in zip(np.atleast_1d(axes).ravel(), rows):
-        ax.imshow(images[row["dataset_index"]])
-        ax.set_title(f"true: {row['actual']}\npred: {row['predicted']} ({row['confidence']:.0%})", fontsize=9)
+        with Image.open(row["path"]) as image:
+            ax.imshow(image.convert("RGB"))
+        ax.set_title(f"true: {row['actual']} | pred: {row['predicted']} ({row['confidence']:.0%})\n"
+                     f"riders: {row['with_helmet']} with, {row['without_helmet']} without helmet", fontsize=8)
     for ax in np.atleast_1d(axes).ravel():
         ax.axis("off")
     figure.suptitle(title)
     figure.tight_layout()
-    figure.savefig(path, dpi=110)
+    figure.savefig(path, dpi=100)
     plt.close(figure)
+
+
+def rider_group(row: dict) -> str:
+    riders = row["with_helmet"] + row["without_helmet"]
+    return "1 rider" if riders == 1 else "2-3 riders" if riders <= 3 else "4+ riders"
 
 
 # ---------------------------------------------------------------- main
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train the CIFAR-10 transfer-learning model.")
-    parser.add_argument("--per-class", type=int, default=30, help="validation/test images per class")
-    parser.add_argument("--epochs", type=int, default=6)
-    parser.add_argument("--quick", action="store_true", help="tiny smoke run: 10 per class, 1 epoch")
+    parser = argparse.ArgumentParser(description="Train the helmet violation model.")
+    parser.add_argument("--quick", action="store_true", help="tiny smoke run: 200 training photos, 1 epoch each")
+    parser.add_argument("--only", choices=[e["name"] for e in EXPERIMENTS],
+                        help="train just one experiment, e.g. the selected one, to reproduce the checkpoint faster")
     args = parser.parse_args()
-    if args.quick:
-        args.per_class, args.epochs = 10, 1
+    experiments = [e for e in EXPERIMENTS if args.only in (None, e["name"])]
 
     started = time.time()
     seed_everything(SEED)
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"device: {device} | torch {torch.__version__} | torchvision {torchvision.__version__}")
+    print(f"device: {device} | torch {torch.__version__} | torchvision {torchvision.__version__}", flush=True)
 
-    train_images, train_labels, test_images, test_labels = load_cifar_subset()
-    train_idx, val_idx, test_idx = make_splits(train_labels, test_labels, args.per_class)
-    split_sizes = {"train": len(train_idx), "validation": len(val_idx), "test": len(test_idx)}
-    print(f"split sizes: {split_sizes}")
-
-    train_set = ArrayImageDataset(train_images, train_labels, training_transform())
-    clean_train_set = ArrayImageDataset(train_images, train_labels, evaluation_transform())
-    test_set = ArrayImageDataset(test_images, test_labels, evaluation_transform())
-    generator = torch.Generator().manual_seed(SEED)
-    loaders = {
-        "train": DataLoader(Subset(train_set, train_idx), batch_size=TRAIN_BATCH_SIZE, shuffle=True,
-                            generator=generator),
-        "val": DataLoader(Subset(clean_train_set, val_idx), batch_size=EVAL_BATCH_SIZE),
-        "test": DataLoader(Subset(test_set, test_idx), batch_size=EVAL_BATCH_SIZE),
+    splits = load_splits()
+    if args.quick:
+        splits["train"] = random.Random(SEED).sample(splits["train"], 200)
+    split_info = {
+        name: {"photos": len(records),
+               "distinct_originals": len({r["original"] for r in records}),
+               "violation": sum(r["label"] for r in records),
+               "no_violation": sum(1 - r["label"] for r in records)}
+        for name, records in splits.items()
     }
+    print("splits:", json.dumps(split_info), flush=True)
 
-    # Baseline: always predict the most common class in the TRAINING split, scored on validation.
-    train_split_labels = [train_labels[i] for i in train_idx]
-    majority_class = max(set(train_split_labels), key=train_split_labels.count)
-    val_labels = [train_labels[i] for i in val_idx]
-    baseline_accuracy = sum(label == majority_class for label in val_labels) / len(val_labels)
-    print(f"majority-class baseline on validation: {baseline_accuracy:.1%} "
-          f"(always '{CLASS_NAMES[majority_class]}')")
+    # Baseline: always predict the most common label in the TRAINING split, scored on validation.
+    train_labels = [r["label"] for r in splits["train"]]
+    majority = max(set(train_labels), key=train_labels.count)
+    val_labels = [r["label"] for r in splits["validation"]]
+    baseline_preds = [majority] * len(val_labels)
+    baseline = {
+        "rule": f"always predict '{CLASS_NAMES[majority]}' (most common label in training)",
+        "validation_accuracy": round(sum(p == y for p, y in zip(baseline_preds, val_labels)) / len(val_labels), 4),
+        "validation_macro_f1": round(float(f1_score(val_labels, baseline_preds, average="macro", zero_division=0)), 4),
+    }
+    print(f"baseline on validation: {baseline}", flush=True)
 
     results = []
-    for experiment in EXPERIMENTS:
-        print(f"\nTraining {experiment['name']} ...")
-        results.append(run_experiment(experiment, loaders, args.epochs, device))
+    for experiment in experiments:
+        print(f"\nTraining {experiment['name']} ...", flush=True)
+        epochs = 1 if args.quick else experiment["epochs"]
+        results.append(run_experiment(experiment, splits, epochs, device))
 
     # Model selection uses validation results only. The test set has not been touched yet.
-    winner = max(results, key=lambda r: (r["best_val_accuracy"], -r["best_val_loss"]))
+    winner = max(results, key=lambda r: (r["best_val_macro_f1"], -r["best_val_loss"]))
     print(f"\nSelected: {winner['name']} (epoch {winner['best_epoch']}, "
-          f"validation accuracy {winner['best_val_accuracy']:.1%})")
+          f"validation macro F1 {winner['best_val_macro_f1']:.3f})", flush=True)
 
+    settings = winner["settings"]
     config = {
         "experiment": winner["name"],
-        "fine_tune_layer4": winner["fine_tune"],
+        "unfrozen_layers": settings["unfreeze"],
+        "image_size": settings["image_size"],
         "best_epoch": winner["best_epoch"],
+        "best_validation_macro_f1": winner["best_val_macro_f1"],
         "best_validation_accuracy": winner["best_val_accuracy"],
         "best_validation_loss": winner["best_val_loss"],
-        "selection_rule": "highest validation accuracy (ties: lower validation loss), across all epochs of both runs",
-        "architecture": "ResNet18 (ImageNet weights) + new Linear(512, 10) head",
+        "selection_rule": "highest validation macro F1 (ties: lower validation loss), across all epochs of all runs",
+        "architecture": "ResNet18 (ImageNet weights) + new Linear(512, 2) head",
         "pretrained_weights": "ResNet18_Weights.IMAGENET1K_V1",
         "trainable_parameters": winner["trainable_parameters"],
-        "loss": "CrossEntropyLoss",
+        "loss": f"CrossEntropyLoss (label_smoothing={settings['label_smoothing']} while training)",
         "optimizer": "AdamW",
-        "learning_rate": LEARNING_RATE,
+        "head_learning_rate": settings["head_lr"],
+        "backbone_learning_rate": settings["backbone_lr"],
+        "cosine_schedule": settings["cosine"],
         "train_batch_size": TRAIN_BATCH_SIZE,
-        "epochs": args.epochs,
+        "epochs": 1 if args.quick else settings["epochs"],
         "seed": SEED,
         "device": str(device),
         # str(): torch.__version__ is a TorchVersion object, which the safe weights_only loader refuses.
         "torch_version": str(torch.__version__),
         "torchvision_version": str(torchvision.__version__),
-        "split_sizes": split_sizes,
+        "splits": split_info,
         "class_names": CLASS_NAMES,
-        "inference_transform": "Resize(256) -> CenterCrop(224) -> ToTensor -> Normalize(ImageNet mean/std)",
+        "inference_transform": f"Resize(({settings['image_size']}, {settings['image_size']})) -> ToTensor "
+                               "-> Normalize(ImageNet mean/std)",
     }
     torch.save({"state_dict": winner["state_dict"], "config": config}, CHECKPOINT_PATH)
     (ARTIFACTS / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -338,64 +426,86 @@ def main() -> None:
     model = build_model(pretrained=False)
     model.load_state_dict(winner["state_dict"])
     model.to(device)
-    test_loss, test_accuracy, actual, predicted, probs = evaluate(model, loaders["test"], device, nn.CrossEntropyLoss())
-    report = classification_report(actual, predicted, labels=list(range(10)), target_names=CLASS_NAMES,
+    test_loader = DataLoader(PhotoDataset(splits["test"], evaluation_transform(settings["image_size"])),
+                             batch_size=EVAL_BATCH_SIZE)
+    test_loss, test_accuracy, test_f1, actual, predicted, probs = evaluate(
+        model, test_loader, device, nn.CrossEntropyLoss())
+    report = classification_report(actual, predicted, labels=[0, 1], target_names=CLASS_NAMES,
                                    zero_division=0, output_dict=True)
-    matrix = confusion_matrix(actual, predicted, labels=list(range(10)))
-    print(f"\nHELD-OUT TEST accuracy: {test_accuracy:.1%} (loss {test_loss:.3f})")
-    print(classification_report(actual, predicted, labels=list(range(10)), target_names=CLASS_NAMES, zero_division=0))
+    matrix = confusion_matrix(actual, predicted, labels=[0, 1])
+    print(f"\nHELD-OUT TEST accuracy: {test_accuracy:.1%} | macro F1 {test_f1:.3f} (loss {test_loss:.3f})")
+    print(classification_report(actual, predicted, labels=[0, 1], target_names=CLASS_NAMES, zero_division=0))
 
     display = ConfusionMatrixDisplay(matrix, display_labels=CLASS_NAMES)
-    display.plot(xticks_rotation=45, cmap="Blues", colorbar=False)
+    display.plot(cmap="Blues", colorbar=False)
     plt.title("Held-out test confusion matrix")
     plt.tight_layout()
     plt.savefig(ARTIFACTS / "confusion_matrix.png", dpi=110)
     plt.close()
 
     rows = []
-    for position, dataset_index in enumerate(test_idx):
+    for position, record in enumerate(splits["test"]):
         rows.append({
-            "test_row": position,
-            "dataset_index": dataset_index,
+            "file": record["path"].name,
+            "path": record["path"],
             "actual": CLASS_NAMES[actual[position]],
             "predicted": CLASS_NAMES[predicted[position]],
             "confidence": round(float(probs[position].max()), 4),
+            "prob_violation": round(float(probs[position][1]), 4),
+            "with_helmet": record["with_helmet"],
+            "without_helmet": record["without_helmet"],
             "correct": actual[position] == predicted[position],
         })
     with (ARTIFACTS / "test_predictions.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        fields = [k for k in rows[0] if k != "path"]
+        writer = csv.DictWriter(file, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
 
-    mistakes = sorted((r for r in rows if not r["correct"]), key=lambda r: -r["confidence"])
-    correct_rows = sorted((r for r in rows if r["correct"]), key=lambda r: -r["confidence"])
-    plot_examples(test_images, mistakes[:8], "Most confident mistakes (held-out test)", ARTIFACTS / "test_errors.png")
-    plot_examples(test_images, correct_rows[:: max(1, len(correct_rows) // 8)][:8],
-                  "Correct predictions (held-out test)", ARTIFACTS / "test_correct.png")
+    false_alarms = sorted((r for r in rows if r["actual"] == "no_violation" and not r["correct"]), key=lambda r: -r["confidence"])
+    missed = sorted((r for r in rows if r["actual"] == "violation" and not r["correct"]), key=lambda r: -r["confidence"])
+    plot_examples(false_alarms[:4] + missed[:4], "Mistakes on the held-out test set (false alarms first, then missed violations)",
+                  ARTIFACTS / "test_errors.png")
+    correct_rows = [r for r in rows if r["correct"]]
+    plot_examples(correct_rows[:: max(1, len(correct_rows) // 8)][:8], "Correct predictions (held-out test)",
+                  ARTIFACTS / "test_correct.png")
 
-    confused = sorted(
-        ({"actual": CLASS_NAMES[i], "predicted": CLASS_NAMES[j], "count": int(matrix[i, j])}
-         for i in range(10) for j in range(10) if i != j and matrix[i, j] > 0),
-        key=lambda c: -c["count"],
-    )
+    by_riders = {}
+    for group in ("1 rider", "2-3 riders", "4+ riders"):
+        group_rows = [r for r in rows if rider_group(r) == group]
+        if group_rows:
+            by_riders[group] = {"photos": len(group_rows),
+                                "accuracy": round(sum(r["correct"] for r in group_rows) / len(group_rows), 3)}
+    strip = lambda r: {k: v for k, v in r.items() if k != "path"}  # noqa: E731
     metrics = {
-        "baseline": {"rule": f"always predict '{CLASS_NAMES[majority_class]}'",
-                     "validation_accuracy": round(baseline_accuracy, 4)},
+        "baseline": baseline,
         "experiments": [{k: v for k, v in r.items() if k != "state_dict"} for r in results],
         "selected": config,
         "test": {
             "accuracy": round(test_accuracy, 4),
+            "macro_f1": round(test_f1, 4),
             "loss": round(test_loss, 4),
-            "macro_f1": round(report["macro avg"]["f1-score"], 4),
             "per_class": {name: {m: round(report[name][m], 3) for m in ("precision", "recall", "f1-score", "support")}
                           for name in CLASS_NAMES},
             "confusion_matrix": matrix.tolist(),
-            "most_confused_pairs": confused[:8],
-            "most_confident_mistakes": mistakes[:8],
+            "false_alarms": len(false_alarms),
+            "missed_violations": len(missed),
+            "accuracy_by_riders": by_riders,
+            "example_false_alarms": [strip(r) for r in false_alarms[:4]],
+            "example_missed_violations": [strip(r) for r in missed[:4]],
         },
         "runtime_minutes": round((time.time() - started) / 60, 1),
     }
     (ARTIFACTS / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+
+    # Copy the small result files (charts + numbers, no data or checkpoint) into docs/ so they can be
+    # committed and shown in the README and the online app. Skipped for smoke runs.
+    if not args.quick and args.only is None:
+        DOCS.mkdir(exist_ok=True)
+        for name in ("metrics.json", "config.json", "learning_curves.png", "confusion_matrix.png",
+                     "test_errors.png", "test_correct.png"):
+            shutil.copy(ARTIFACTS / name, DOCS / name)
+    print(f"accuracy by number of riders: {by_riders}")
     print(f"Saved checkpoint, config, curves, confusion matrix and predictions to {ARTIFACTS} "
           f"({metrics['runtime_minutes']} min)")
 
